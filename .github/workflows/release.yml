@@ -1,0 +1,124 @@
+# Release workflow for ivvfcam-bridge.
+#
+# Triggered by pushing a tag "vMAJOR.MINOR.PATCH[-suffix]" or manually ("Run workflow")
+# for a tag that already exists. It verifies the tagged sources (format, vet, race
+# tests), cross-compiles static binaries (linux/amd64, linux/arm64, linux/arm armv7, windows/amd64,
+# android/arm64), writes SHA256SUMS
+# and publishes a GitHub release using the preinstalled gh CLI (no third-party release
+# action). Re-running for the same tag updates the existing release (idempotent).
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to release, e.g. v0.1.0'
+        required: true
+        type: string
+
+# Default: read-only. Only the release job below raises this to contents: write.
+permissions:
+  contents: read
+
+# One run per tag at a time; never cancel a run that is publishing.
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    # The only job and the only place with write access (needed to create the release).
+    permissions:
+      contents: write
+    env:
+      # Tag to release: the dispatch input, or the pushed tag. Scripts read it from the
+      # environment ($TAG); it is never interpolated into shell code via ${{ }}.
+      TAG: ${{ inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      # Reject anything that is not a plain semantic version tag before using it further.
+      - name: Validate tag
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+            echo "::error::Invalid tag '$TAG' (expected vMAJOR.MINOR.PATCH[-suffix])"
+            exit 1
+          fi
+
+      # Check out exactly the tagged commit (for dispatch the tag must already exist).
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+          fetch-depth: 0
+
+      # Use the Go version declared in go.mod.
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Check formatting
+        run: make fmt
+
+      # go vet + go test -race.
+      - name: Vet and test
+        run: make test
+
+      # The tag becomes main.version inside all five binaries.
+      - name: Cross compile
+        run: make cross VERSION="$TAG"
+
+      # The linux/amd64 binary runs on the runner; the others cannot, so for them the tag is
+      # looked up in the binary's bytes instead.
+      - name: Check embedded version
+        run: |
+          for f in dist/ivvfcam-bridge-linux-arm64 dist/ivvfcam-bridge-linux-arm \
+                   dist/ivvfcam-bridge-windows-amd64.exe dist/ivvfcam-bridge-android-arm64; do
+            if ! grep -a -q -F -- "$TAG" "$f"; then
+              echo "::error::$f does not contain $TAG"; exit 1
+            fi
+          done
+          out="$(dist/ivvfcam-bridge-linux-amd64 --version)"
+          echo "$out"
+          case "$out" in
+            *"$TAG"*) ;;
+            *) echo "::error::Binary does not report $TAG"; exit 1 ;;
+          esac
+
+      # Checksums with bare file names so "sha256sum -c SHA256SUMS" works in the download folder.
+      - name: Write checksums
+        run: |
+          cd dist
+          # SHA256SUMS and release-notes.md do not exist yet, so the glob only matches binaries.
+          sha256sum ivvfcam-bridge-* > SHA256SUMS
+          cat SHA256SUMS
+
+      # Fill the placeholders of the template and append the checksums.
+      - name: Render release notes
+        run: |
+          sed -e "s|@TAG@|$TAG|g" -e "s|@REPO@|$GITHUB_REPOSITORY|g" \
+            .github/release-notes.md > dist/release-notes.md
+          {
+            echo
+            echo "SHA256SUMS:"
+            echo
+            echo '```'
+            cat dist/SHA256SUMS
+            echo '```'
+          } >> dist/release-notes.md
+
+      # Create the release, or update it when it exists already (re-run / dispatch).
+      # A suffix such as -rc1 marks a prerelease; the flag is re-applied on updates too.
+      - name: Publish release
+        run: |
+          assets=(dist/ivvfcam-bridge-* dist/SHA256SUMS)
+          if [[ "$TAG" == *-* ]]; then pre="--prerelease=true"; else pre="--prerelease=false"; fi
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+            gh release edit "$TAG" --notes-file dist/release-notes.md "$pre"
+          else
+            gh release create "$TAG" "${assets[@]}" \
+              --title "$TAG" --notes-file dist/release-notes.md --verify-tag "$pre"
+          fi
